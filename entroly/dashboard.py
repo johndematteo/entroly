@@ -19,8 +19,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import platform
+import sys
 import threading
 import time
+from importlib.metadata import PackageNotFoundError, version
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
@@ -28,6 +32,9 @@ logger = logging.getLogger("entroly.dashboard")
 
 # ── Engine reference (set by start_dashboard) ─────────────────────────────────
 _engine: Any | None = None
+_started_at: float | None = None
+_dashboard_port: int = 9378
+_runtime_info: dict[str, Any] = {}
 _lock = threading.Lock()
 
 # Per-request tracking (populated by proxy integration)
@@ -54,6 +61,141 @@ def _safe_json(obj: Any) -> Any:
             return 0.0
         return round(obj, 6)
     return obj
+
+
+def configure_runtime(**info: Any) -> None:
+    """Attach process/runtime metadata for standalone proxy/dashboard mode."""
+    _runtime_info.update({k: v for k, v in info.items() if v is not None})
+
+
+def _pkg_version(name: str, default: str = "unknown") -> str:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return default
+
+
+def _engine_stats() -> dict[str, Any]:
+    if _engine is None:
+        return {}
+    try:
+        if hasattr(_engine, "_use_rust") and _engine._use_rust and hasattr(_engine, "_rust"):
+            return dict(_engine._rust.stats())
+        if hasattr(_engine, "stats"):
+            return dict(_engine.stats())
+    except Exception:
+        return {}
+    return {}
+
+
+def _standalone_control_status() -> dict[str, Any]:
+    """Best-effort control status for `entroly go`, `proxy`, and `dashboard`."""
+    stats = _engine_stats()
+    session_stats = stats.get("session", {}) if isinstance(stats.get("session"), dict) else {}
+    cwd = _runtime_info.get("repo_path") or os.getcwd()
+    indexed_files = int(
+        stats.get("total_fragments")
+        or stats.get("fragment_count")
+        or stats.get("fragments")
+        or session_stats.get("total_fragments")
+        or stats.get("dedup", {}).get("indexed_fragments", 0)
+        or 0
+    )
+    total_tokens = int(
+        stats.get("total_tokens")
+        or stats.get("tokens")
+        or stats.get("total_tokens_tracked")
+        or session_stats.get("total_tokens_tracked")
+        or 0
+    )
+    now = time.time()
+    started = _started_at or now
+    proxy_port = int(_runtime_info.get("proxy_port") or 9377)
+    proxy_running = bool(_runtime_info.get("proxy_running", False))
+
+    return {
+        "status": "running",
+        "mode": _runtime_info.get("mode", "standalone"),
+        "version": _pkg_version("entroly", "0.14.0"),
+        "core_version": _pkg_version("entroly-core", "not installed"),
+        "python_version": platform.python_version(),
+        "python_executable": sys.executable,
+        "started_at": started,
+        "uptime_s": round(now - started, 1),
+        "optimization": {
+            "enabled": not bool(_runtime_info.get("bypass_mode", False)),
+            "bypass": bool(_runtime_info.get("bypass_mode", False)),
+            "quality": _runtime_info.get("quality_mode", "balanced"),
+        },
+        "proxy": {
+            "name": "proxy",
+            "running": proxy_running,
+            "port": proxy_port,
+            "transport": None,
+            "pid": os.getpid() if proxy_running else None,
+            "started_at": started if proxy_running else None,
+            "error": None,
+        },
+        "dashboard": {
+            "name": "dashboard",
+            "running": True,
+            "port": _dashboard_port,
+            "transport": "http",
+            "pid": os.getpid(),
+            "started_at": started,
+            "error": None,
+        },
+        "mcp": {
+            "name": "mcp",
+            "running": False,
+            "port": None,
+            "transport": None,
+            "pid": None,
+            "started_at": None,
+            "error": None,
+        },
+        "repos": [{
+            "path": cwd,
+            "watching": bool(_runtime_info.get("watching", False)),
+            "indexed_files": indexed_files,
+            "total_tokens": total_tokens,
+            "last_sync": _runtime_info.get("last_sync") or started,
+        }],
+        "learning": {
+            "local_enabled": True,
+            "autotune_enabled": True,
+        },
+        "federation": {
+            "enabled": False,
+            "mode": "off",
+        },
+    }
+
+
+def _standalone_learning() -> dict[str, Any]:
+    weights = {}
+    if _engine is not None and hasattr(_engine, "_rust"):
+        rust = _engine._rust
+        weights = {
+            "recency": round(getattr(rust, "w_recency", 0.3), 4),
+            "frequency": round(getattr(rust, "w_frequency", 0.25), 4),
+            "semantic": round(getattr(rust, "w_semantic", 0.25), 4),
+            "entropy": round(getattr(rust, "w_entropy", 0.2), 4),
+        }
+    return {
+        "local_enabled": True,
+        "autotune_enabled": True,
+        "weights": weights,
+    }
+
+
+def _standalone_last_context() -> dict[str, Any]:
+    if _engine is not None and hasattr(_engine, "_rust"):
+        try:
+            return dict(_engine._rust.explain_selection())
+        except Exception:
+            pass
+    return {}
 
 
 def _get_full_snapshot() -> dict:
@@ -968,7 +1110,21 @@ class DashboardHandler(BaseHTTPRequestHandler):
         daemon = get_daemon()
 
         if daemon is None:
-            data = {"error": "daemon not running", "hint": "use `entroly daemon` to start"}
+            status = _standalone_control_status()
+            if key == "status":
+                data = status
+            elif key == "repos":
+                data = {"repos": status["repos"]}
+            elif key == "learning":
+                data = _standalone_learning()
+            elif key == "federation":
+                data = status["federation"]
+            elif key == "context_last":
+                data = _standalone_last_context()
+            elif key == "logs":
+                data = {"lines": []}
+            else:
+                data = {"error": f"unknown key: {key}"}
         elif key == "status":
             data = daemon.state.to_dict()
         elif key == "repos":
@@ -1018,8 +1174,10 @@ def start_dashboard(engine: Any = None, port: int = 9378, daemon: bool = True):
     Returns:
         The HTTPServer instance.
     """
-    global _engine
+    global _engine, _started_at, _dashboard_port
     _engine = engine
+    _started_at = time.time()
+    _dashboard_port = port
 
     class _ReuseAddrHTTPServer(HTTPServer):
         allow_reuse_address = True

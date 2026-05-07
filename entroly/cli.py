@@ -678,6 +678,7 @@ def cmd_proxy(args):
     if args.quality is not None:
         quality_val = resolve_quality(args.quality)
         config.quality = quality_val
+        config.quality_mode = args.quality
         config._apply_quality_dial(quality_val)
 
     # Initialize engine + auto-index codebase (non-blocking for large repos)
@@ -1616,8 +1617,10 @@ def cmd_go(args):
     # Step 4: Smart quality recommendation
     config = ProxyConfig.from_env()
     recommended = _recommend_quality(project, file_count)
-    quality_val = resolve_quality(getattr(args, "quality", None) or recommended)
+    quality_mode = getattr(args, "quality", None) or recommended
+    quality_val = resolve_quality(quality_mode)
     config.quality = quality_val
+    config.quality_mode = quality_mode
     config._apply_quality_dial(quality_val)
     if args.port:
         config.port = args.port
