@@ -2406,7 +2406,18 @@ def create_proxy_app(
     # (skipped when called from the daemon, which starts its own dashboard)
     if start_dashboard:
         try:
-            from .dashboard import start_dashboard as _start_dash
+            from .dashboard import configure_runtime, start_dashboard as _start_dash
+            configure_runtime(
+                mode="proxy",
+                proxy_running=True,
+                proxy_port=getattr(config, "port", 9377),
+                quality_mode=getattr(config, "quality_mode", None),
+                quality=getattr(config, "quality", None),
+                bypass_mode=os.environ.get("ENTROLY_BYPASS") == "1",
+                repo_path=os.getcwd(),
+                watching=True,
+                last_sync=time.time(),
+            )
             _start_dash(engine=engine, port=9378, daemon=True)
             logger.info("Value dashboard live at http://localhost:9378")
         except Exception as e:
